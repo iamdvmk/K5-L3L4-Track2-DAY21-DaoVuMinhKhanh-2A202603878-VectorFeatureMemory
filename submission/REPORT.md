@@ -1,6 +1,6 @@
 # Báo cáo Lab 21: tra giao dịch tương tự trong luồng phê duyệt thẻ
 
-Họ tên: Đào Vũ Minh Khánh · MSSV: 2A202603878 · Mã học viên (`--team`): 
+Họ tên: Đào Vũ Minh Khánh · MSSV: 2A202603878 · Mã học viên (`hv2A202603878`): 
 
 Máy đo: CPU Intel(R) Core(TM) i5-14400F, số lõi 16, RAM 16GB, hệ điều hành Windows 11, compose dùng (`compose.yaml` hay thêm `compose.small.yaml`): compose.yaml
 
@@ -329,28 +329,115 @@ Thiết lập: 180 000 dòng, 300 truy vấn, k = 10, `ef_search = 40`. Index HN
 
 ## Phần D: cuộc đua giờ cao điểm
 
-Dòng leaderboard tốt nhất (`results/leaderboard.csv`) và `results/race-*.json` tương ứng: _(điền)_
+Dòng leaderboard tốt nhất (`results/leaderboard.csv`) và `results/race-*.json` tương ứng: `results/leaderboard.csv` mới có **một** dòng, ứng với lượt race duy nhất (`results/race-attempts.csv`, 1/3 lượt): `2026-12-07 23:38:14, hv2A202603878, qd-int8, build mặc định, ef=64`. Kết quả: **QPS 1 286.6, p99 33.09 ms, recall 0.956, ghosts 0, write_ratio 0.996, mem 446.1 MB, size 402.0 MB, `slo_met = False`, `failed = "p99,no_errors"`, score 0.0**. Tệp chi tiết: `results/race-hv2A202603878-qd-int8-20261207-233814.json`. Lượt này **trượt 2/6 điều kiện**:
 
-`insert_lag_p99_s`: _(điền)_ · `erasure_lag_p99_s`: _(điền)_ · `write_ratio`: _(điền)_
+- p99 33.09 ms > 25 ms;
+- có 1 lỗi gRPC `StatusCode.INTERNAL "Exception deserializing response!"`.
+
+Bốn điều kiện còn lại đạt: recall, 0 ghost, độ tươi, ghi kịp. `submission/race-config.json` (`qd-int8`, `opt=""`, `set="ef=64"`) khớp đúng dòng này.
+
+`insert_lag_p99_s`: **0.123 s** (p50 0.063, max 0.269; ngưỡng 2 s) · `erasure_lag_p99_s`: **0.126 s** (p50 0.073, max 0.308) · `write_ratio`: **0.996** (2 995/3 000 insert, 239/240 khách bị xoá, 656 dòng)
 
 Năm câu giải thích, mỗi câu dẫn số đo Phần A–C:
-1. _(điền)_
-2. _(điền)_
-3. _(điền)_
-4. _(điền)_
-5. _(điền)_
+
+1. **Chọn Qdrant int8 thay vì `pg-hnsw` vì số đo của Phần B.** Ở recall ≈ 0.95:
+   - `qd-int8 ef=64` đạt 2 922 QPS với p99 4.73 ms.
+   - `pg-hnsw ef_search=40` đạt 2 285 QPS với p99 7.90 ms (`results/sweep.csv`).
+   - Chênh +28 %, lớn hơn mức nhiễu khoảng 10 % đo ở B2.
+
+   Khi có ghi, tập dượt `pg-hnsw ef_search=40` giữ được p99 22.46 ms và recall 0.953, nhưng `insert_lag_p99_s` = **9.09 s**, vượt xa ngưỡng 2 s (`results/churn-pg-hnsw-20261207-222251.json`). Lý do là server đã bão hoà CPU (`server_cores` 3.98/4, giống mức bão hoà khoảng 3.9 core ở A3), nên các lệnh chèn vào đồ thị HNSW phải xếp hàng sau 16 client đọc. Qdrant giữ lag khoảng 0.12 s.
+2. **Chọn `ef=64` chứ không phải `ef=32` (rẻ nhất đạt ≥ 0.90 ở B1) vì cần biên an toàn cho recall.** `ef=32` chỉ đạt recall 0.9070, sát ngưỡng 0.90. B2 cho thấy mức nhiễu khi chạy lại không nhỏ, và recall ở lượt đua đo trên tập sống sau khi đã chèn và xoá. Với `ef=64`, recall ở lượt đua là **0.956**, dư 0.056. Không chọn `rescore=0` vì tập dượt cho thấy int8 không chấm lại bằng vector gốc thì recall chạm trần dưới 0.90:
+   - `ef=64, rescore=0`: recall 0.8852 (`churn-qd-int8-20261207-230622.json`);
+   - `ef=128, rescore=0`: recall 0.8987 (`churn-qd-int8-20261207-230759.json`).
+
+   Cấu hình `ef=64, rescore=0` là lần duy nhất có p99 đạt (21.65 ms), nhưng lại trượt recall.
+3. **p99 vượt ngưỡng vì 16 client đã nằm sau đầu gối.** Ở A3, đầu gối nằm ở conc ≈ 8. Ở conc = 16, `pg-hnsw` chỉ đọc đã có p99 17.7 ms, tức 70 % ngân sách. Cộng thêm 50 insert/s và 4 khách xoá/s thì không còn biên. Dòng thời gian trong json cho thấy tải xấu dần theo thời gian chứ không đứng yên:
+   - p99 theo cửa sổ 5 s tăng từ 25.1 ms (t = 0) lên 31.6 ms (t = 40) rồi 86.1 ms (t = 55);
+   - QPS giảm từ 1 705 xuống 685.
+
+   Cơ chế: `stats_after` có `live_rows` = 97 339 nhưng `indexed` = 95 000. Khoảng 2 339 điểm mới nằm trong segment chưa có HNSW, nên mỗi truy vấn phải quét vét cạn phần này, và phần đó lớn dần suốt lượt đua. Theo Little (16 = X × R), R tăng thì QPS phải giảm. Đây là cùng một dạng lỗi "rẽ sang quét exact khi tập nhỏ" mà Qdrant tự áp dụng ở C2 và C5 (`full_scan_threshold` khoảng 2 560): rẻ với một chi nhánh 358 điểm, nhưng tốn kém khi bị gọi ở mọi truy vấn.
+4. **Phần ghi đạt hết là đúng như kỳ vọng từ cơ chế của từng engine.** Qdrant ghi bằng `upsert(wait=True)` vào segment ghi và xoá theo danh sách id. Một khách được xoá trọn trong một lệnh, nên không có trạng thái xoá dở. Kết quả: 0 ghost, erasure lag p99 0.126 s, write_ratio 0.996.
+
+   Để so sánh, `pg-vchordrq` cũng ghi rẻ (insert lag 0.11–0.18 s) nhưng p99 lên 52–67 ms (`churn-pg-vchordrq-*.json`). Điều này khớp với mức QPS thấp hơn HNSW khoảng 38 % ở B1. Còn `pg-halfvec`, dù index nhỏ hơn một nửa (185.6 MB so với 371.1 MB trong `results/state.json`), vẫn có p99 39.18 ms và insert lag 37.2 s. Vector nhẹ hơn không cứu được khi CPU đã bão hoà.
+5. **Hai lỗi còn lại không chỉ đến từ index, và có hệ quả cho việc chấm lại.**
+   - Lỗi `no_errors` là lỗi giải mã phản hồi gRPC phía client.
+   - `server_cores` của Qdrant chỉ là 3.35 trên 4 core được ghim, trong khi Postgres ở A3 đạt khoảng 3.9. Như vậy một phần độ trễ có thể nằm ở client Python/gRPC trên Windows chứ không ở server.
+   - Một tập dượt khác cùng cấu hình `ef=64` cũng ra p99 58.46 ms kèm 16 lỗi (`churn-qd-int8-20261207-222805.json`), còn lần dượt tốt nhất là 28.69 ms. Cấu hình này dao động khoảng 2 lần giữa các lần chạy, đúng mức nhiễu p99 đã thấy ở B2.
+
+   Kết luận: với máy này, chưa cấu hình nào đã thử đạt cả 6 điều kiện. Cấu hình gần nhất trượt p99 khoảng 15 % (`ef=64`) hoặc trượt recall khoảng 0.015 (`rescore=0`). Lượt race tiếp theo chỉ nên chạy sau khi một lần `churn` đạt đủ 6 điều kiện có biên.
 
 ## Phần E: memo kiến trúc cho hội đồng rủi ro (tối đa 1 trang)
 
-Lựa chọn (pgvector trong Postgres sẵn có / Qdrant tách riêng / kết hợp): _(điền)_
+Lựa chọn (pgvector trong Postgres sẵn có / Qdrant tách riêng / kết hợp): **pgvector (HNSW) trong Postgres sẵn có**, với ba điều kiện kèm theo:
 
-1. **Số đo** (p99, QPS tại recall ≥ 0,90, catch@1% ở cấu hình chọn, fill ở chi nhánh 1%): _(điền)_
-2. **Cô lập chi nhánh** (cơ chế, đường rò đã kiểm thử, rủi ro còn lại): _(điền)_
-3. **Dữ liệu nhạy cảm và quyền xoá** (dẫn đúng điều, khoản; cơ chế xoá theo `customer_id`; `erasure_lag_p99_s` so với thời hạn; VACUUM và optimizer; khi nào được giữ lại hồ sơ và vector nằm ở đâu): _(điền)_
-4. **Vận hành theo TT 09/2020** (cấp độ hệ thống, loại thông tin và mã hoá khi lưu, sao lưu và khôi phục, log, tài khoản dịch vụ; thêm một hệ thống thì phải làm thêm gì): _(điền)_
-5. **Rollback** (cách quay lại và thời gian): _(điền)_
-6. **Giới hạn của bằng chứng**: _(điền)_
+- tách đọc ra các replica để không node nào chạy quá khoảng 70 % CPU (A3: 3 replica);
+- định tuyến chi nhánh nhỏ sang exact-btree;
+- chưa lên production khi chưa đo lại độ tươi ở tải đó.
+
+Không chọn Qdrant: Qdrant nhanh hơn ở B1 nhưng trượt p99 ở Phần D, và là một hệ thống thứ hai phải tự dựng phân quyền, backup và log để đạt cùng cấp độ an toàn.
+
+1. **Số đo:**
+   - **QPS tại recall ≥ 0.90** (`pg-hnsw ef_search=20`, `results/sweep.csv`): recall 0.9102, 3 372 QPS ở c = 8.
+   - **Cấu hình chọn** (`ef_search=40`): recall 0.9554, 2 285 QPS, p99 7.90 ms ở c = 8 và 17.7 ms ở c = 16 (`ramp.csv`).
+   - **catch@1%** với HNSW m=16, ef_search=40: 0.876 / 0.886 qua hai lần build, so với exact 0.8915 (`fraud.csv`).
+   - **Fill ở chi nhánh 1 %** (chi nhánh 18): `rls` chỉ đạt **0.04**. `rls-iterative` đạt 1.00 nhưng p99 31.17 ms; exact-btree đạt 1.00 với p99 2.59 ms (`branch.csv`).
+   - **Khi có ghi đồng thời:** p99 22.46 ms, 0 ghost, nhưng insert lag p99 **9.09 s > 2 s** (`churn-pg-hnsw-20261207-222251.json`). Đây là rủi ro mở.
+2. **Cô lập chi nhánh:**
+   - **Cơ chế:** RLS với `FORCE`, ứng dụng chạy bằng role `analyst` (NOBYPASSRLS), ngữ cảnh đặt bằng `SET LOCAL`/`set_config(..., true)` trong từng giao dịch. Thiếu ngữ cảnh thì trả 0 dòng (fail-closed).
+   - **Đã kiểm thử:** 8/8 phép thử của `leak-20261207-221124.json` cho kết quả đúng kỳ vọng. Bốn đường lách (pool, view, `SECURITY DEFINER`, `BYPASSRLS`) đều rò được (17 605 / 178 136 / 9 / 178 136 dòng lạ) và đã có cách sửa cùng kiểm thử CI (C4).
+   - **Rủi ro còn lại:**
+     - superuser và `etl_job` vẫn đọc được toàn ngân hàng;
+     - các view hoặc hàm thêm sau này có thể mở lại đường rò nếu CI không chặn;
+     - RLS lọc sau index nên có thể hỏng fill một cách im lặng (C1);
+     - RLS cộng thêm độ trễ (p99 8–12 ms).
+3. **Dữ liệu nhạy cảm và quyền xoá:**
+   - **Phân loại:** lịch sử giao dịch là dữ liệu nhạy cảm theo NĐ 356/2025 Đ4 k1 điểm k. Vì vậy bắt buộc phân quyền hạn chế và có biện pháp bảo mật (Đ4 k2). Embedding được coi là **dữ liệu cá nhân**: nó tính từ giao dịch của một khách, và qua bảng lineage vẫn giúp xác định được khách đó. Dữ liệu này chưa được khử nhận dạng (Luật 91/2025 Đ2 k1), và dữ liệu đã mã hoá vẫn là dữ liệu cá nhân (Đ12 k1).
+   - **Quyền xoá:** Luật 91 Đ4 k1 điểm d và Đ14 k1.
+   - **Cơ chế xoá:** tra bảng lineage `customer_id` → danh sách id, rồi chạy **một** lệnh `DELETE ... WHERE id = ANY(...)`, nên khách được xoá trọn hoặc không bị xoá gì. Kết quả 0 ghost.
+   - **Thời hạn:** `erasure_lag_p99_s` đo được là 8.92 s (pg) và 0.126 s (Qdrant). Thời hạn luật định là phản hồi trong 2 ngày làm việc và thực hiện trong 20 ngày (NĐ 356 Đ5 k4). Nút thắt vì vậy nằm ở **quy trình** (xác minh yêu cầu, xét ngoại lệ, xử lý bản sao lưu), không nằm ở kỹ thuật.
+   - **Xoá trên đĩa:** `DELETE` chỉ làm bản ghi không còn được trả về. Tuple, nút trong đồ thị HNSW, WAL và bản sao lưu vẫn còn dữ liệu cho đến khi `VACUUM`. Ở Qdrant, optimizer gộp segment cũng có độ trễ tương tự. Để đạt yêu cầu "biện pháp an toàn, chặn khôi phục trái phép" (Đ14 k3) cần:
+     - chạy `VACUUM` sau mỗi lô xoá;
+     - giới hạn thời gian giữ WAL;
+     - mã hoá bản sao lưu và đặt thời hạn giữ có giới hạn.
+   - **Ngoại lệ được giữ lại:** khi dữ liệu thuộc diện phòng, chống tội phạm (Đ14 k2, dẫn Đ19 k1 điểm b) hoặc luật chuyên ngành buộc lưu giữ, ngân hàng được giữ lại hồ sơ. Khi đó vector được **chuyển khỏi bảng phục vụ** sang một bảng lưu trữ có quyền truy cập hạn chế và có log, và ngân hàng phải thông báo lý do cho chủ thể (Đ14 k5).
+4. **Vận hành theo TT 09/2020** (chưa kiểm tra các văn bản sửa đổi):
+   - **Cấp độ:** bước tra cứu nằm trong luồng phê duyệt thẻ chạy 24/7, nên là **cấp độ 3** (Đ5 k4 điểm c). Nếu ngân hàng có từ 10 triệu khách trở lên thì là cấp độ 4 (Đ5 k5 điểm b), và cả hệ thống lấy theo cấp cao nhất (Đ5 k7).
+   - **Loại thông tin:** vector là "thông tin cá nhân" về giao dịch (Đ4 k3). Do NĐ 356 xếp loại này là nhạy cảm, ngân hàng đồng thời xếp nó là thông tin hạn chế tiếp cận (Đ4 k4), nên phải **mã hoá khi lưu** (Đ8 k3) và có phương án chống thất thoát dữ liệu (Đ8 k4).
+   - **Sao lưu:** pgvector dùng lại backup sẵn có: tự động trong 24 giờ, đưa bản sao ra nơi khác trong ngày làm việc kế tiếp, thử khôi phục mỗi năm (Đ22). Index có thể build lại từ bảng (60.9 s ở 95k dòng, `state.json`).
+   - **Log:** ghi đăng nhập, thay đổi cấu hình, truy cập dữ liệu, lỗi và hiệu năng; giữ 3 tháng trực tuyến tập trung và 1 năm sao lưu (Đ26).
+   - **Tài khoản:** `analyst` và `etl_job` mỗi tài khoản gắn với một người chịu trách nhiệm và chỉ dùng đúng mục đích. Tài khoản quản trị đi qua máy trung gian và có giới hạn thời gian (Đ28). Phân quyền tối thiểu (Đ30 k3).
+   - **Thêm Qdrant thì phải làm thêm:** phân cấp độ riêng, mã hoá khi lưu, snapshot và thử khôi phục, log tập trung, xác thực và phân quyền riêng, wrapper bắt buộc filter (C5), kiểm tra an toàn trước khi lên production (Đ37, Đ42), và hệ thống dự phòng thay thế được trong 4 giờ (Đ49–52).
+5. **Rollback:**
+   - Index mới được tạo bằng `CREATE INDEX CONCURRENTLY` song song với index cũ; tham số chọn index nằm sau một feature flag. Đây là phương án khôi phục theo Đ41.
+   - Thời gian quay lại:
+     - đổi `ef_search` hoặc tắt flag: vài giây;
+     - xoá index mới khi index cũ vẫn còn: vài phút;
+     - nếu index cũ đã bị xoá thì phải build lại (60.9 s ở 95k, và nhiều giờ ở quy mô 100 triệu).
+   - Nút thắt thật là **thời gian phát hiện**: nhãn gian lận về chậm nhiều ngày. Vì vậy trước khi chuyển hẳn, chạy song song (shadow) và so điểm với exact trên một mẫu truy vấn, đồng thời cảnh báo theo fill và phân bố điểm.
+6. **Giới hạn của bằng chứng:**
+   - PaySim là dữ liệu mô phỏng, và catch dao động khoảng ±0.009 cùng với mỗi lần build.
+   - Cohere 768 chiều chỉ là proxy độ khó, metadata ngân hàng là gán giả lập.
+   - Tải closed loop đánh giá thấp đuôi độ trễ.
+   - 100K vector nằm gọn trong RAM, khác quy mô thật.
+   - Chỉ đo trên một máy (4 core ghim, Windows) và mỗi điểm chạy ít lần; độ tươi mới đo ở mức CPU bão hoà.
+   - Lượt race Phần D đã trượt, tức là chưa có cấu hình nào được chứng minh đạt đủ SLO.
+   - Phần pháp lý dựa trên tóm tắt của người soạn lab, không phải tư vấn pháp lý.
 
 ## Ghi chú dùng AI
 
-Công cụ đã dùng, dùng vào việc gì, phần nào bạn tự kiểm lại bằng số đo: _(điền)_
+**Công cụ:** Claude (Anthropic, model Claude Opus 5.5), dùng qua giao diện chat claude.ai.
+
+**Dùng vào việc gì:**
+- **Soạn văn bản:** AI soạn bản nháp câu trả lời cho các Phần A–E từ đó: bảng số liệu, lập luận cơ chế, memo.
+- **Tính toán phụ:** kiểm định luật Little (X × R), ngoại suy tuyến tính ngưỡng cần ANN, số replica, độ lệch chuẩn/CV của 3 lần chạy B2, sai số chuẩn của catch@1%, fill kỳ vọng `ef_search × tỉ lệ` ở C1.
+- **Gợi ý cơ chế:** giải thích vì sao fill < 1, vì sao recall giảm nhiều hơn catch, các đường lách RLS, và vì sao p99 tăng dần trong lượt race (điểm mới chèn chưa vào HNSW).
+
+**Phần tôi tự kiểm lại bằng số đo:**
+- Đối chiếu từng con số trong bảng A–D với tệp gốc trong `results/` (dòng và tham số tương ứng).
+- Chạy lại các phép tính Little, CV, fill kỳ vọng và ngoại suy.
+- Sửa lại A2 theo đúng bộ nhớ PaySim 70 119 dòng × 10 chiều. Bản nháp AI ban đầu dùng nhầm 95 000 dòng của Cohere.
+- Sửa ghi chú overhead RLS ở C2 theo mã đo thực tế trong `branch_search`. Overhead đến từ các lượt đi về BEGIN/SET LOCAL/set_config/COMMIT, không phải từ việc đánh giá policy như bản nháp nói.
+- Xác nhận lượt race trượt SLO (p99 33.09 ms, 1 lỗi) bằng `results/race-hv2A202603878-qd-int8-20261207-233814.json`.
+- Đối chiếu các điều, khoản pháp lý trong memo với `docs/LEGAL_NOTES.md`. Chưa đối chiếu với bản chính thức, và chưa kiểm tra các văn bản sửa đổi TT 09/2020.
+
+**Phần chưa kiểm chứng bằng số đo của tôi:** giải thích lỗi gRPC phía client, giả thuyết insert lag giảm khi tách replica (Phần E), và phần lý thuyết về `halfvec`. Các ý này ghi rõ là giả thuyết hoặc rủi ro mở.
