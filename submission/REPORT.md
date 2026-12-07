@@ -12,14 +12,63 @@ Quy ước: mọi con số phải có trong `results/`. Ghi đường dẫn tệ
 
 | Bước trong luồng phê duyệt | Ước lượng (ms) | Lý do |
 |---|---:|---|
-| _(điền)_ | _(điền)_ | _(điền)_ |
-| Tra vector | ≤ 25 (p99) | _(điền)_ |
+| Mạng vào + API gateway (TLS, auth, parse request) | 10 | Một lượt mạng trong cùng region kèm bắt tay TLS (kết nối được giữ sẵn), và kiểm tra token |
+| Lấy feature online (Redis/feature store: lịch sử tài khoản, số dư, velocity) | 15 | 1–2 lần đọc key-value. p99 của cache thường vài ms, nhưng có thể phải gọi nhiều key |
+| Tạo vector giao dịch (chuẩn hoá feature / embedding) | 10 | Chạy trên CPU trong process, không đi qua mạng. Để rộng tay phòng khi dùng model embedding nhỏ |
+| Tra vector | ≤ 25 (p99) | Đây là bước nặng nhất: gọi DB qua mạng rồi duyệt HNSW. Số đo: p99 = 7.7 ms ở conc=1 và 17.7 ms ở conc=16, nên mốc 25 ms còn biên. Đường gạch 25 ms trong `ramp.png` chỉ bị vượt từ conc=32 |
+| Chấm điểm model + rule engine | 15 | Model cây/GBM trên vài trăm feature cộng các rule cứng (hạn mức, blacklist) |
+| Ra quyết định + trả kết quả (mạng ra) | 10 | Ghép kết quả và một lượt mạng về. Ghi audit log chạy bất đồng bộ nên không tính vào đường găng |
+| Dự phòng (GC pause, retry 1 lần, jitter) | 15 | Cộng p99 của từng bước vốn đã bi quan, nhưng vẫn cần chừa chỗ cho sự kiện hiếm và cho lúc dữ liệu tăng |
+| **Tổng** | **100** | |
 
-Vì sao SLO đặt trên p99 chứ không phải trung bình: _(điền)_
+Vì sao SLO đặt trên p99 chứ không phải trung bình: mỗi request là một giao dịch thật của một khách hàng. Nếu quá 100 ms, hệ thống chỉ còn hai lối, đều tốn kém: hoặc duyệt "mù" không qua kiểm tra (lọt gian lận), hoặc từ chối hay timeout (mất doanh thu, khách khó chịu). Ở 2 000 TPS, 1 % đuôi tương đương 20 giao dịch mỗi giây, khoảng 72 000 giao dịch mỗi giờ. Giá trị trung bình lại che mất đuôi. Ngay trong `ramp.csv`, ở conc=32 có mean = 14.3 ms, đạt mức 25 ms, nhưng p99 = 38.2 ms, vi phạm. Ở conc=1, p99/mean ≈ 3.4×. Một luồng gọi nhiều bước nối tiếp thì càng dễ dính đuôi của ít nhất một bước, nên phải khống chế p99 của từng bước.
 
-**A2.** p50 và p99 của exact search trên PaySim (`results/fraud.csv`, dòng `index=none`): _(điền)_. Có cần ANN ở quy mô này không, và từ quy mô nào thì bắt buộc: _(điền)_
+**A2.** p50 và p99 của exact search trên PaySim (`results/fraud.csv`, dòng `index=none`): **p50 = 9.66 ms, p99 = 18.34 ms**, `uses_index=False` (quét tuần tự). Đổi lại, chất lượng là trần tuyệt đối: recall = 1.0, ROC-AUC = 0.9796, bắt được 89.15 % gian lận ở mức ở FPR = 1 % (catch_at_fpr).
 
-**A3.** Đầu gối trong `results/ramp.csv` và `results/ramp.png`: _(điền)_. Kiểm `L=X*R` so với `conc`: _(điền)_. Số replica cho 2 000 TPS giờ cao điểm, kèm cách tính: _(điền)_
+Có cần ANN ở quy mô này không, và từ quy mô nào thì bắt buộc:
+
+- **Xét độ trễ một request:** chưa bắt buộc. Với bộ nhớ PaySim 70 119 dòng × 10 chiều (dòng memory= khi chạy fraud), p99 18.3 ms vẫn dưới 25 ms. Chi phí quét tuần tự tăng tuyến tính theo N, nên p99 chạm 25 ms khi N ≈ 70 119 × 25 / 18,34 ≈ 95 600 dòng. Nghĩa là chỉ cần dữ liệu tăng thêm khoảng 36 % là vỡ SLO, kể cả khi không có tải. Phép ngoại suy chỉ đúng với vector 10 chiều. Thời gian tìm kiếm tỉ lệ với N × d, nên vector nhiều chiều hơn sẽ có N* nhỏ hơn
+- **Xét thông lượng:** **bắt buộc ngay từ bây giờ.** Mỗi truy vấn exact tốn khoảng 10 ms CPU (giả định), nên một core chỉ phục vụ được khoảng 100 QPS. 2 000 TPS sẽ cần khoảng 20 core bận liên tục. Trong khi đó HNSW (p50 1.89 ms ở conc=1) đạt 2 260 QPS chỉ với khoảng 3.9 core (`server_cores`).
+- **Kết luận:** với 70k vector, exact chỉ hợp làm baseline và thước đo recall. Production phải dùng ANN, và ngưỡng N ≈ 95,6k là ngưỡng ước lượng ngay cả khi tải thấp.
+- Lưu ý: `fraud.csv` mới có dòng exact. Cần thêm dòng HNSW với `ef_search=40` để xác nhận catch_at_fpr và ROC-AUC không tụt so với trần này, trước khi chốt cấu hình.
+
+**A3.** Đầu gối trong `results/ramp.csv` và `results/ramp.png`:
+
+| conc | QPS | Mức tăng QPS | p99 (ms) | server_cores |
+|---:|---:|---:|---:|---:|
+| 4 | 1 727 | | 5.2 | 2.65 |
+| **8** | **2 079** | +20 % | **9.9** | 3.69 |
+| 16 | 2 260 (đỉnh) | +9 % | 17.7 | 3.92 |
+| 32 | 2 239 | −1 % | **38.2 ✗** | 3.93 |
+| 64 | 2 151 | −4 % | 72.1 ✗ | 3.83 |
+
+- **Đầu gối ở conc ≈ 8** (khoảng 2 080 QPS, p99 9.9 ms). Từ 8 lên 16 client, QPS chỉ tăng 9 % nhưng p99 tăng 79 %. Từ 16 trở đi QPS đi ngang rồi giảm, trong khi `server_cores` bão hoà quanh 3.9. Như vậy hệ thống bị giới hạn bởi CPU, khả năng cao là 4 core, và không bị throttle (`throttled_pct = 0`).
+- **Điểm vận hành tối đa còn đạt SLO là conc=16**: 2 260 QPS, p99 17.7 ms < 25. Đến conc=32 thì vi phạm.
+- Ghi chú: ở conc=1, p99 (7.7 ms) cao hơn ở conc=2. Đây nhiều khả năng là hiệu ứng khởi động (cache nguội, kết nối mới), không phải hành vi thật.
+
+Kiểm `L=X*R` so với `conc` (X = QPS, R = mean_ms):
+
+| conc | X (QPS) | R (mean, s) | X × R |
+|---:|---:|---:|---:|
+| 1 | 436.0 | 0.00229 | 1.00 |
+| 2 | 1 082.7 | 0.00185 | 2.00 |
+| 4 | 1 727.2 | 0.00232 | 4.01 |
+| 8 | 2 078.7 | 0.00385 | 8.00 |
+| 16 | 2 260.3 | 0.00708 | 16.00 |
+| 32 | 2 238.9 | 0.01431 | 32.04 |
+| 64 | 2 150.9 | 0.02984 | 64.18 |
+
+Tất cả khớp với `conc` trong phạm vi 0.3 %. Điều đó cho thấy đây là tải vòng kín, không có think time, không có request rơi hay lỗi (`errors = 0`), và phép đo nhất quán. Lưu ý phải dùng **mean**: dùng p50 sẽ không khớp. Sau đầu gối, phần R tăng thêm hoàn toàn là thời gian xếp hàng. Thời gian phục vụ thực chỉ khoảng 3.92 core / 2 260 QPS ≈ 1.7 ms CPU mỗi truy vấn, nhưng ở conc=64 thì R = 64 / 2 151 ≈ 29.8 ms.
+
+Số replica cho 2 000 TPS giờ cao điểm, kèm cách tính (giả định mỗi giao dịch cần 1 lần tra vector):
+
+1. **Cận dưới lý thuyết:** ⌈2 000 / 2 260⌉ = 1 replica, nhưng khi đó utilization khoảng 88 %. Traffic thật là vòng mở (Poisson, có burst trong từng giây), không phải vòng kín như bài ramp. Ở mức ρ ≈ 0.9, hàng đợi và p99 sẽ tăng vọt, nên không dùng được.
+2. **Giữ utilization ≤ 70 %:** công suất an toàn mỗi replica ≈ 0.7 × 2 260 ≈ 1 580 QPS, tức hơi dưới đầu gối 2 080. Cần ⌈2 000 / 1 580⌉ = **2 replica**.
+3. **Cộng N+1 để chịu được mất một node** (deploy, lỗi phần cứng): **3 replica**.
+   - Bình thường, mỗi replica nhận khoảng 667 QPS (ρ ≈ 30 %, vùng conc 1–2, p99 < 8 ms).
+   - Mất một node, mỗi replica còn lại nhận 1 000 QPS (ρ ≈ 44 %, vẫn dưới đầu gối, p99 khoảng 5–10 ms).
+   - Nếu chỉ có 2 replica mà mất một, replica còn lại phải gánh 2 000 QPS ở ρ ≈ 88 %, tức đúng tình huống ở bước 1.
+4. **Kết quả: 3 replica.** Mỗi replica giữ trọn index trong RAM (`mem_mb` ≈ 839 MB), không vấn đề. Theo Little, mỗi replica chỉ có L ≈ 667 × 0.002 ≈ 1.3 truy vấn đồng thời. Nên đặt connection pool tối đa khoảng 8 kết nối mỗi replica (đúng đầu gối), để khi có burst thì request xếp hàng ở pool thay vì làm DB quá tải.
 
 ## Phần B: index và đánh đổi
 

@@ -1,0 +1,17 @@
+{
+  "pg": {
+    "engine": "pg-hnsw",
+    "build": {},
+    "metrics": {
+      "load_s": 3.0,
+      "build_s": 60.9,
+      "plan_uses_index": true,
+      "table_mb": 380.8,
+      "index_mb": 371.1,
+      "live_rows": 95000,
+      "dead_rows": 0,
+      "mem_mb": 838.7
+    },
+    "ts": "2026-12-07 21:06:33"
+  }
+}
