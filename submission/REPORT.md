@@ -1,8 +1,8 @@
 # Báo cáo Lab 21: tra giao dịch tương tự trong luồng phê duyệt thẻ
 
-Họ tên: _(điền)_ · MSSV: _(điền)_ · Mã học viên (`--team`): _(điền)_
+Họ tên: Đào Vũ Minh Khánh · MSSV: 2A202603878 · Mã học viên (`--team`): 
 
-Máy đo: CPU _(điền)_, số lõi _(điền)_, RAM _(điền)_, hệ điều hành _(điền)_, compose dùng (`compose.yaml` hay thêm `compose.small.yaml`): _(điền)_
+Máy đo: CPU Intel(R) Core(TM) i5-14400F, số lõi 16, RAM 16GB, hệ điều hành Windows 11, compose dùng (`compose.yaml` hay thêm `compose.small.yaml`): compose.yaml
 
 Quy ước: mọi con số phải có trong `results/`. Ghi đường dẫn tệp và dòng (hoặc tham số) sau mỗi số. 3–5 trang, memo Phần E tối đa 1 trang.
 
